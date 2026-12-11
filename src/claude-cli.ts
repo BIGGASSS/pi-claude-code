@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { spawn, type ChildProcess } from "node:child_process";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
+import { getShellConfig } from "@earendil-works/pi-coding-agent";
 import { TurnRelay } from "./turn-relay.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
 import { envFlagEnabled } from "./env.ts";
@@ -641,6 +642,10 @@ function processEnvironment(
   if (purpose === "request") {
     env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
     env.DISABLE_TELEMETRY = "1";
+    // Claude Code names $SHELL in its environment info ("Shell: zsh"), but
+    // pi's bash tool runs commands in bash. Point SHELL at the shell pi uses
+    // so the model writes commands for the shell that actually runs them.
+    if (process.platform !== "win32") env.SHELL = getShellConfig().shell;
   }
   if (typeof extraBody.max_tokens === "number") env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(extraBody.max_tokens);
   return env;

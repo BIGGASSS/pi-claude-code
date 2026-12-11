@@ -957,6 +957,8 @@ if (process.argv.includes("--system-prompt-file")) {
   for (const name of ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING"]) {
     if (process.env[name] !== "1") throw new Error(\`worker privacy flag missing: \${name}\`);
   }
+  // Claude Code reports SHELL to the model; it must name the shell pi's bash tool runs.
+  if (process.platform !== "win32" && /zsh$/.test(process.env.SHELL ?? "")) throw new Error("login shell leaked to worker");
 }
 if (process.cwd() !== process.env.EXPECTED_CWD) throw new Error(\`wrong cwd: \${process.cwd()}\`);
 if (process.env.CLAUDE_CODE_ENTRYPOINT !== "pi-agent") throw new Error(\`wrong entrypoint: \${process.env.CLAUDE_CODE_ENTRYPOINT}\`);
@@ -1096,6 +1098,7 @@ for await (const line of input) {
         PI_CLAUDE_CODE_COMMAND: executable,
         EXPECTED_CWD: workingRoot,
         EXPECTED_SYSTEM_PROMPT: "system",
+        SHELL: "/usr/bin/zsh",
       },
       timeoutMs: 5_000,
       onEvent: (event) => events.push(event.type),
