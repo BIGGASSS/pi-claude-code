@@ -140,6 +140,17 @@ export function describeFailure(error: unknown): string {
   return text;
 }
 
+function isMessagesPath(pathname: string, prefix: string): boolean {
+  const root = `${prefix}/v1/messages`;
+  if (pathname === root) return true;
+  if (!pathname.startsWith(`${root}/`)) return false;
+
+  // Claude Code can route inference under /v1/messages/. Other Messages API
+  // operations must not consume the turn's single generation request.
+  const [operation] = pathname.slice(root.length + 1).split("/", 1);
+  return operation !== "count_tokens" && operation !== "batches";
+}
+
 export class TurnRelay {
   capture: AnthropicCapture;
   used = false;
@@ -268,7 +279,7 @@ export class TurnRelay {
 
   private async handle(request: http.IncomingMessage, response: http.ServerResponse): Promise<void> {
     const requestUrl = new URL(request.url ?? "/", "http://127.0.0.1");
-    if (request.method !== "POST" || requestUrl.pathname !== `${this.prefix}/v1/messages` || request.headers.origin) {
+    if (request.method !== "POST" || !isMessagesPath(requestUrl.pathname, this.prefix) || request.headers.origin) {
       response.writeHead(404).end();
       return;
     }
@@ -321,7 +332,7 @@ export class TurnRelay {
         hostname: this.upstream.hostname,
         port: this.upstream.port || undefined,
         method: "POST",
-        path: `${pathPrefix}/v1/messages${requestUrl.search}`,
+        path: `${pathPrefix}${requestUrl.pathname.slice(this.prefix.length)}${requestUrl.search}`,
         headers,
         timeout: this.timeoutMs,
         autoSelectFamilyAttemptTimeout: Math.max(

@@ -19,7 +19,9 @@ function listen(server: http.Server): Promise<number> {
 test("relays one upstream Messages request and captures its SSE response", async () => {
   const upstreamBodies: string[] = [];
   const upstreamBetas: string[] = [];
+  const upstreamPaths: string[] = [];
   const upstream = http.createServer(async (request, response) => {
+    upstreamPaths.push(request.url!);
     let body = "";
     for await (const chunk of request) body += chunk;
     upstreamBodies.push(body);
@@ -44,7 +46,7 @@ test("relays one upstream Messages request and captures its SSE response", async
   const upstreamPort = await listen(upstream);
   const observed: string[] = [];
   const relay = new TurnRelay(
-    `http://127.0.0.1:${upstreamPort}`,
+    `http://127.0.0.1:${upstreamPort}/gateway/`,
     5_000,
     (event) => observed.push(event.type),
     (body) => Buffer.from(JSON.stringify({ ...JSON.parse(body.toString("utf8")), rewritten: true })),
@@ -53,7 +55,13 @@ test("relays one upstream Messages request and captures its SSE response", async
 
   try {
     const baseUrl = await relay.start();
-    const first = await fetch(`${baseUrl}/v1/messages`, {
+    for (const path of ["/v1/messages-other", "/v1/messages/count_tokens?beta=true", "/v1/messages/batches/id/cancel"]) {
+      const rejected = await fetch(`${baseUrl}${path}`, { method: "POST", body: "{}" });
+      assert.equal(rejected.status, 404, path);
+    }
+    assert.equal(relay.used, false);
+
+    const first = await fetch(`${baseUrl}/v1/messages/route/example?beta=true`, {
       method: "POST",
       headers: { "anthropic-beta": "existing-test" },
       body: "{}",
@@ -64,6 +72,7 @@ test("relays one upstream Messages request and captures its SSE response", async
     assert.equal(second.status, 400);
     await relay.settled();
 
+    assert.deepEqual(upstreamPaths, ["/gateway/v1/messages/route/example?beta=true"]);
     assert.equal(upstreamBodies.length, 1);
     assert.deepEqual(JSON.parse(upstreamBodies[0]!), { rewritten: true });
     assert.deepEqual(JSON.parse(relay.originalRequestBody!.toString("utf8")), {});
@@ -83,6 +92,7 @@ test("relays one upstream Messages request and captures its SSE response", async
     assert.equal(next.status, 200);
     await next.text();
     await relay.settled();
+    assert.equal(upstreamPaths[1], "/gateway/v1/messages");
     assert.equal(upstreamBodies.length, 2);
     assert.deepEqual(JSON.parse(upstreamBodies[1]!), { turn: 2 });
     assert.equal(relay.denied, 0);
