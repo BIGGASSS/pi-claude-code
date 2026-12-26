@@ -9,11 +9,11 @@ const COMMAND = "claude-code-auto-resume";
 const ACCOUNT_LIMIT = /^(?:Claude Code account quota exceeded|Incomplete Claude Code upstream response) \(status 429, .*would exceed your account['’]s rate limit/iu;
 
 // As in T3 Code's usageLimitRecovery, arm only the failed turn, never a
-// previously expired reset. Only the opt-in survives a restart, not a timer.
-export function registerAutoResume(pi: ExtensionAPI, preference = join(getAgentDir(), COMMAND), probe = readUsage) {
+// previously expired reset. Only the preference survives a restart, not a timer.
+export function registerAutoResume(pi: ExtensionAPI, disabledFile = join(getAgentDir(), `${COMMAND}.disabled`), probe = readUsage) {
   let failure: AssistantMessage | undefined;
   let pending: AbortController | undefined;
-  const enabled = () => existsSync(preference);
+  const enabled = () => !existsSync(disabledFile);
 
   function cancel() {
     failure = undefined;
@@ -89,10 +89,10 @@ export function registerAutoResume(pi: ExtensionAPI, preference = join(getAgentD
         return;
       }
       const on = action === "toggle" ? !enabled() : action === "on";
-      if (on) writeFileSync(preference, "", { flag: "a", mode: 0o600 });
+      if (on) rmSync(disabledFile, { force: true });
       else {
         cancel();
-        rmSync(preference, { force: true });
+        writeFileSync(disabledFile, "", { flag: "a", mode: 0o600 });
       }
       ctx.ui.notify(`Claude Code auto-resume ${on ? "on" : "off"}.`, "info");
       if (on && failure && ctx.isIdle()) void schedule(ctx, failure);

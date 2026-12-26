@@ -58,7 +58,7 @@ function setup(t: TestContext, probe = async (_signal?: AbortSignal) => parseUsa
     registerCommand(name: string, command: { handler: Handler }) { handlers[name] = command.handler; },
     sendUserMessage(text: string) { sent.push(text); },
   } as unknown as ExtensionAPI;
-  const enabled = registerAutoResume(pi, join(root, "enabled"), probe);
+  const enabled = registerAutoResume(pi, join(root, "disabled"), probe);
   const emit = (name: string, event: unknown = {}) => handlers[name](event, ctx);
   const command = (action: string) => emit("claude-code-auto-resume", action);
   async function settle(message: unknown = failure) {
@@ -70,12 +70,10 @@ function setup(t: TestContext, probe = async (_signal?: AbortSignal) => parseUsa
   return { ctx, sent, command, enabled, emit, settle };
 }
 
-test("opt in after a 429 and resume once, only after both full windows reset", async (t) => {
-  const { settle, enabled, command, sent, ctx } = setup(t);
-  assert.equal(enabled(), false);
+test("auto-resume defaults to on and resumes once after both full windows reset", async (t) => {
+  const { settle, enabled, sent, ctx } = setup(t);
+  assert.equal(enabled(), true);
   await settle();
-  await command("on");
-  await Promise.resolve();
   ctx.sessionManager.getBranch = () => [{ type: "message", id: "failed" }, { type: "session_info", id: "name" }];
   t.mock.timers.tick(4999);
   assert.deepEqual(sent, []);
@@ -85,10 +83,22 @@ test("opt in after a 429 and resume once, only after both full windows reset", a
   assert.equal(sent.length, 1);
 });
 
+test("toggle off suppresses recovery until re-enabled after a 429", async (t) => {
+  const { settle, command, sent, enabled } = setup(t);
+  await command("");
+  assert.equal(enabled(), false);
+  await settle();
+  t.mock.timers.tick(5000);
+  assert.deepEqual(sent, []);
+  await command("on");
+  await Promise.resolve();
+  t.mock.timers.tick(5000);
+  assert.deepEqual(sent, ["Continue where you left off."]);
+});
+
 test("uses the rejected window's epoch seconds without probing and ignores expired resets", async (t) => {
   const probe = t.mock.fn(async () => parseUsage(undefined));
-  const { settle, command, sent } = setup(t, probe);
-  await command("");
+  const { settle, sent } = setup(t, probe);
   const message = {
     ...failure, errorMessage: `Incomplete Claude Code upstream response ${detail}`,
     diagnostics: [{ type: "claude-code.rate-limit", details: { resetsAt: now / 1000 + 2 } }],
@@ -104,7 +114,6 @@ test("uses the rejected window's epoch seconds without probing and ignores expir
 
 test("cancelling an in-flight check prevents it from arming and preserves the preference", async (t) => {
   const { settle, command, sent, enabled } = setup(t);
-  await command("on");
   const pending = settle();
   await command("cancel");
   await pending;
@@ -115,7 +124,6 @@ test("cancelling an in-flight check prevents it from arming and preserves the pr
 
 test("do not continue a superseded, cancelled or busy turn, or a transient 429", async (t) => {
   const { settle, emit, command, ctx, sent, enabled } = setup(t);
-  await command("on");
   for (const event of ["agent_start", "session_tree", "model_select", "session_shutdown"]) {
     await settle();
     emit(event);

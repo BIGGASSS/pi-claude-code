@@ -70,11 +70,10 @@ disappear from the model list a moment after startup.
 
 ## Auto-resume after a usage limit
 
-Run `/claude-code-auto-resume on` to opt in, either before a turn or after
-an account-limit 429 in the current session. Pi won't immediately retry that
-error. It uses Claude Code's rejected-limit reset time, or checks for exhausted
-five-hour and weekly windows if that time is missing. Without a known future
-reset, it won't schedule anything.
+Auto-resume is on by default. When Claude Code returns an account-limit 429,
+Pi won't immediately retry. It uses Claude Code's rejected-limit reset time,
+or checks for exhausted five-hour and weekly windows if that time is missing.
+Without a known future reset, it won't schedule anything.
 
 Keep Pi open. At reset, the extension sends “Continue where you left off.”
 only if the same session and model are still idle with no queued work. This
@@ -82,8 +81,9 @@ starts a normal turn with your current tool permissions and billing settings.
 
 - `/claude-code-auto-resume cancel` cancels just the pending continuation.
 - `/claude-code-auto-resume off` also disables future auto-resumes.
-- With no argument the command toggles the setting. It defaults to off and is
-  saved in the Pi agent directory. Starting another turn, switching models,
+- `/claude-code-auto-resume on` re-enables it, even after a 429 in this session.
+- With no argument the command toggles the setting. Your choice is saved in
+  the Pi agent directory. Starting another turn, switching models,
   navigating the session tree, reloading or exiting cancels the pending wait.
 
 ## Configuration
