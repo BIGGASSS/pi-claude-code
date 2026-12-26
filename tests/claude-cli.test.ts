@@ -1373,6 +1373,22 @@ test("reports an upstream connection lost before a response as a retryable error
   assert.equal(refused.retryable, true);
 });
 
+test("does not retry account rate limits but still retries transient 429s", async () => {
+  const throttled = (message: string) =>
+    failingUpstreamTurn(async (request, response) => {
+      for await (const _chunk of request);
+      response
+        .writeHead(429, { "content-type": "application/json" })
+        .end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message } }));
+    });
+
+  const reason = "This request would exceed your account's rate limit. Please try again later.";
+  const account = await throttled(reason);
+  assert.ok(account.message.includes(reason));
+  assert.equal(account.retryable, false);
+  assert.equal((await throttled("Too many requests")).retryable, true);
+});
+
 test("reports upstream 5xx as retryable and keeps 4xx non-retryable", async () => {
   // 529 (overloaded) is not in Pi's status list and may come without a body.
   const overloaded = await failingUpstreamTurn(async (request, response) => {

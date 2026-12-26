@@ -1438,6 +1438,10 @@ class ClaudeProcess {
           if (upstreamError) detail += `, upstream said: ${upstreamError.slice(0, 500)}`;
           // Claude Code's native retries are off, so Pi's retry classifier is the
           // only retry left. Word transient failures so it recognizes them.
+          if (this.relay.status === 429 && /would exceed your account['’]s rate limit/iu.test(upstreamError)) {
+            // Pi treats "quota exceeded" as non-retryable even when the error includes 429.
+            throw new Error(`Claude Code account quota exceeded (${detail})`);
+          }
           if (this.relay.status === 200 && !this.relay.capture.complete && !upstreamError) {
             // A dropped stream with no upstream error is a transport failure.
             throw new Error(`Claude Code upstream stream ended before message_stop (${detail})`);
