@@ -8,6 +8,7 @@ import test from "node:test";
 import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
   cachedClaudeProcessCount,
+  ClaudeQuotaError,
   closeClaudeProcesses,
   discoverClaudeModels,
   getClaudeStatus,
@@ -1269,7 +1270,7 @@ for await (const line of input) {
  */
 async function failingUpstreamTurn(
   upstream?: (request: http.IncomingMessage, response: http.ServerResponse) => void,
-): Promise<{ message: string; retryable: boolean }> {
+): Promise<{ message: string; retryable: boolean; resetsAt?: number }> {
   let server: http.Server | undefined;
   let port: number;
   if (upstream) {
@@ -1307,6 +1308,9 @@ for await (const line of input) {
         body: JSON.stringify({messages: [frame.message]}),
       });
       await response.text();
+      if (response.status === 429) console.log(JSON.stringify({
+        type: "rate_limit_event", rate_limit_info: {status: "rejected", resetsAt: 1791991200}
+      }));
     } catch {}
   }
   console.log(JSON.stringify({type: "result", subtype: "error_during_execution", is_error: true}));
@@ -1332,7 +1336,8 @@ for await (const line of input) {
       (error: Error) => error,
     );
     const failed = { role: "assistant", stopReason: "error", errorMessage: error.message } as AssistantMessage;
-    return { message: error.message, retryable: isRetryableAssistantError(failed) };
+    const resetsAt = error instanceof ClaudeQuotaError ? error.resetsAt : undefined;
+    return { message: error.message, retryable: isRetryableAssistantError(failed), resetsAt };
   } finally {
     closeClaudeProcesses();
     if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
@@ -1386,6 +1391,7 @@ test("does not retry account rate limits but still retries transient 429s", asyn
   const account = await throttled(reason);
   assert.ok(account.message.includes(reason));
   assert.equal(account.retryable, false);
+  assert.equal(account.resetsAt, 1791991200);
   assert.equal((await throttled("Too many requests")).retryable, true);
 });
 

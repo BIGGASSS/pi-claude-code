@@ -57,13 +57,34 @@ The extension uses whatever login Claude Code currently has. You don't need
 Pi's `/login` or `/logout` for this provider. The extension doesn't read, copy,
 or store your Claude Code credentials.
 
-Run `/claude-code-status` in Pi to check that Claude Code is installed and
-logged in.
+Run `/claude-code-status` in Pi to check the login, plan, and auto-resume
+setting. It asks Claude Code for current five-hour and weekly usage, including
+remaining percentages and local reset times. It also shows model-specific
+limits and monthly spend when reported. Older CLIs or accounts without usage
+data can show “unavailable” even when logged in.
 
 To keep startup fast, the extension saves the last logged-in status (not
 credentials) in `~/.pi/agent/cache/claude-code-status.json` and checks the
 real status in the background after Pi starts. After you log out, the models
 disappear from the model list a moment after startup.
+
+## Auto-resume after a usage limit
+
+Run `/claude-code-auto-resume on` to opt in, either before a turn or after
+an account-limit 429 in the current session. Pi won't immediately retry that
+error. It uses Claude Code's rejected-limit reset time, or checks for exhausted
+five-hour and weekly windows if that time is missing. Without a known future
+reset, it won't schedule anything.
+
+Keep Pi open. At reset, the extension sends “Continue where you left off.”
+only if the same session and model are still idle with no queued work. This
+starts a normal turn with your current tool permissions and billing settings.
+
+- `/claude-code-auto-resume cancel` cancels just the pending continuation.
+- `/claude-code-auto-resume off` also disables future auto-resumes.
+- With no argument the command toggles the setting. It defaults to off and is
+  saved in the Pi agent directory. Starting another turn, switching models,
+  navigating the session tree, reloading or exiting cancels the pending wait.
 
 ## Configuration
 

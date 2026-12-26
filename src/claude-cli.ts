@@ -46,6 +46,13 @@ export interface ClaudeStatus {
   diagnostic?: boolean;
 }
 
+export class ClaudeQuotaError extends Error {
+  constructor(detail: string, readonly resetsAt?: number) {
+    // Pi treats "quota exceeded" as non-retryable even when the error includes 429.
+    super(`Claude Code account quota exceeded (${detail})`);
+  }
+}
+
 export interface RunClaudeInput {
   model: string;
   /** Working directory exposed to Claude and used for Pi tool paths. */
@@ -331,10 +338,31 @@ export async function discoverClaudeModels(
   signal?: AbortSignal,
   timeoutMs = 20_000,
 ): Promise<DiscoveredClaudeModel[]> {
+  const response = await controlProbe("models", envInput, signal, timeoutMs);
+  const models = Array.isArray(response?.models) ? response.models.filter(isDiscoveredModel) : [];
+  if (!models.length) throw new Error("Claude Code returned no selectable models");
+  return models;
+}
+
+/** Like T3 Code's capabilities probe, ask the CLI for limits without scanning local transcripts. */
+export async function getClaudeUsage(env: Record<string, string | undefined>, signal?: AbortSignal) {
+  const response = await controlProbe("usage", env, signal, 15_000);
+  return response?.rate_limits_available === true ? response.rate_limits : undefined;
+}
+
+async function controlProbe(
+  kind: "models" | "usage",
+  envInput: Record<string, string | undefined>,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<Record<string, unknown> | undefined> {
   signal?.throwIfAborted();
+  const label = kind === "models" ? "model discovery" : "usage check";
   const env = processEnvironment(envInput, {}, "discovery");
+  if (kind === "usage") env.DISABLE_TELEMETRY = "1";
   const command = await resolveClaudeExecutable(env);
   if (!command) throw new Error(INSTALL_HINT);
+  signal?.throwIfAborted();
 
   const args = [
     "-p",
@@ -378,19 +406,20 @@ export async function discoverClaudeModels(
     killProcessTree(child);
   }, timeoutMs);
 
-  const requestId = `pi-models-${Date.now()}`;
-  child.stdin?.write(
-    `${JSON.stringify({ type: "control_request", request_id: requestId, request: { subtype: "initialize" } })}\n`,
-  );
-  child.stdin?.end(
-    `${JSON.stringify({
-      type: "user",
-      message: { role: "user", content: [{ type: "text", text: "model-catalog-probe" }] },
-      shouldQuery: false,
-    })}\n`,
-  );
+  // Subscribe before reading stdout: a short-lived probe can exit before EOF.
+  const exit = childExit(child).catch((error: Error) => error);
+  child.stdin?.on("error", abort);
+  const initialize = { type: "control_request", request_id: "init", request: { subtype: "initialize" } };
+  const usage = { type: "control_request", request_id: "usage", request: { subtype: "get_usage", skip_behaviors: true } };
+  const catalog = {
+    type: "user",
+    message: { role: "user", content: [{ type: "text", text: "model-catalog-probe" }] },
+    shouldQuery: false,
+  };
+  const requestId = kind === "usage" ? usage.request_id : initialize.request_id;
+  child.stdin?.end(`${JSON.stringify(initialize)}\n${JSON.stringify(kind === "usage" ? usage : catalog)}\n`);
 
-  let models: DiscoveredClaudeModel[] | undefined;
+  let response: Record<string, unknown> | undefined;
   try {
     const reader = createInterface({ input: child.stdout!, crlfDelay: Infinity });
     for await (const line of reader) {
@@ -401,20 +430,19 @@ export async function discoverClaudeModels(
       } catch {
         continue;
       }
-      if (event.type !== "control_response") continue;
+      if (event?.type !== "control_response") continue;
       const envelope = event.response as Record<string, unknown> | undefined;
       if (envelope?.request_id !== requestId || envelope.subtype !== "success") continue;
-      const response = envelope.response as Record<string, unknown> | undefined;
-      if (Array.isArray(response?.models)) models = response.models.filter(isDiscoveredModel);
+      response = envelope.response as Record<string, unknown> | undefined;
     }
-    const exitCode = await childExit(child);
+    const exitCode = await exit;
     signal?.throwIfAborted();
-    if (timedOut) throw new Error("Claude Code model discovery timed out");
-    if (exitCode !== 0) throw new Error(`Claude Code model discovery failed${stderr ? `: ${stderr.trim().slice(-500)}` : ""}`);
-    if (!models?.length) throw new Error("Claude Code returned no selectable models");
-    return models;
+    if (timedOut) throw new Error(`Claude Code ${label} timed out`);
+    if (exitCode instanceof Error) throw exitCode;
+    if (exitCode !== 0) throw new Error(`Claude Code ${label} failed${stderr ? `: ${stderr.trim().slice(-500)}` : ""}`);
+    return response;
   } catch (error) {
-    if (timedOut) throw new Error("Claude Code model discovery timed out", { cause: error });
+    if (timedOut) throw new Error(`Claude Code ${label} timed out`, { cause: error });
     throw error;
   } finally {
     clearTimeout(timer);
@@ -1383,6 +1411,7 @@ class ClaudeProcess {
     const assistants: NativeMessage[] = [];
     let result: NativeResult | undefined;
     let nativeError: string | undefined;
+    let rejectedLimit: RateLimitInfo | undefined;
     let turnUuid: string | undefined;
     let rateLimit: RateLimitInfo | undefined;
 
@@ -1411,8 +1440,10 @@ class ClaudeProcess {
         if (!event) throw await this.exitError("Claude Code exited before completing its response");
         if (event.type === "assistant") {
           const error = nativeErrorText(event);
-          if (error !== undefined) nativeError = error;
-          else assistants.push(event.message);
+          if (error !== undefined) {
+            nativeError = error;
+            if (event.error === "rate_limit") rejectedLimit = event.api_error_params?.rate_limit_info;
+          } else assistants.push(event.message);
         } else if (event.type === "result") {
           // A late result from an earlier turn may still sit in the queue.
           if (turnUuid && resultIsForAnotherMessage(event, turnUuid)) continue;
@@ -1439,8 +1470,8 @@ class ClaudeProcess {
           // Claude Code's native retries are off, so Pi's retry classifier is the
           // only retry left. Word transient failures so it recognizes them.
           if (this.relay.status === 429 && /would exceed your account['’]s rate limit/iu.test(upstreamError)) {
-            // Pi treats "quota exceeded" as non-retryable even when the error includes 429.
-            throw new Error(`Claude Code account quota exceeded (${detail})`);
+            const reset = rejectedLimit?.status === "rejected" ? rejectedLimit.resetsAt : undefined;
+            throw new ClaudeQuotaError(detail, reset ?? (rateLimit?.status === "rejected" ? rateLimit.resetsAt : undefined));
           }
           if (this.relay.status === 200 && !this.relay.capture.complete && !upstreamError) {
             // A dropped stream with no upstream error is a transport failure.

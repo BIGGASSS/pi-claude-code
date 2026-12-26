@@ -1,4 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerAutoResume } from "./auto-resume.ts";
+import { formatUsage, parseUsage, readUsage } from "./usage.ts";
 import { getClaudeStatus } from "./claude-cli.ts";
 import { PROVIDER_ID } from "./model-catalog.ts";
 import { claudeCodeEnv, createClaudeCodeProvider, revalidateClaudeStatus } from "./provider.ts";
@@ -17,8 +19,9 @@ export default function claudeCodeExtension(pi: ExtensionAPI): void {
       .catch(() => {});
   });
 
+  const autoResume = registerAutoResume(pi);
   pi.registerCommand("claude-code-status", {
-    description: "Check the Claude Code executable and subscription login",
+    description: "Check Claude Code login, usage limits and auto-resume",
     handler: async (_args, ctx) => {
       const status = await getClaudeStatus(claudeCodeEnv(), ctx.signal);
       if (!status.available || !status.loggedIn) {
@@ -26,7 +29,13 @@ export default function claudeCodeExtension(pi: ExtensionAPI): void {
         return;
       }
       const plan = status.plan ? ` (${status.plan})` : "";
-      ctx.ui.notify(`Claude Code is installed and logged in${plan}`, "info");
+      const usage = await readUsage(ctx.signal).catch(() => parseUsage(undefined));
+      if (ctx.signal?.aborted) return;
+      ctx.ui.notify([
+        `Claude Code is installed and logged in${plan}`,
+        formatUsage(usage),
+        `Auto-resume: ${autoResume() ? "on" : "off"} · /claude-code-auto-resume`,
+      ].join("\n"), "info");
     },
   });
 }

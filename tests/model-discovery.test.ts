@@ -3,7 +3,7 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { discoverClaudeModels } from "../src/claude-cli.ts";
+import { discoverClaudeModels, getClaudeUsage } from "../src/claude-cli.ts";
 
 const PRIVACY_FLAGS = [
   "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
@@ -37,6 +37,15 @@ let initialized = false;
 for await (const line of readline.createInterface({ input: process.stdin })) {
   const frame = JSON.parse(line);
   if (frame.type === "control_request") {
+    if (frame.request.subtype === "get_usage") {
+      assert(initialized);
+      assert.equal(frame.request.skip_behaviors, true);
+      console.log(JSON.stringify({type: "control_response", response: {
+        subtype: "success", request_id: frame.request_id,
+        response: {rate_limits_available: true, rate_limits: {five_hour: {utilization: 23}}}
+      }}));
+      continue;
+    }
     assert.equal(frame.request.subtype, "initialize");
     initialized = true;
     const privacy = process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC || process.env.DISABLE_TELEMETRY ||
@@ -70,6 +79,10 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       const env = JSON.parse(await readFile(environmentLog, "utf8"));
       for (const name of PRIVACY_FLAGS) assert.equal(env[name], undefined, name);
       for (const name of SAFETY_FLAGS) assert.equal(env[name], "1", name);
+    });
+
+    await t.test("asks the configured CLI for usage, not a model turn or transcript scan", async () => {
+      assert.deepEqual(await getClaudeUsage(baseEnv), { five_hour: { utilization: 23 } });
     });
 
     for (const name of PRIVACY_FLAGS) {
