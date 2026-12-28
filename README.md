@@ -86,6 +86,21 @@ starts a normal turn with your current tool permissions and billing settings.
   the Pi agent directory. Starting another turn, switching models,
   navigating the session tree, reloading or exiting cancels the pending wait.
 
+### Headless subagents
+
+Ordinary JSON and print invocations still exit on quota exhaustion. A worker
+extension can opt in during startup:
+
+```ts
+pi.on("session_start", () => pi.events.emit("claude-code:worker", true));
+```
+
+In `--mode json`, the worker then waits in the same process and retries only
+the rejected request, keeping completed tool results in context. It emits an
+`entry_appended` event with `entry.customType === "claude-code-auto-resume"`
+and `entry.data.reset` (Unix milliseconds) for the parent's countdown. Cancel
+the worker to stop waiting. The saved auto-resume preference still applies.
+
 ## Configuration
 
 These environment variables are optional:

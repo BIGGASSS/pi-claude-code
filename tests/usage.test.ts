@@ -45,21 +45,27 @@ function setup(t: TestContext, probe = async (_signal?: AbortSignal) => parseUsa
   const root = mkdtempSync(join(tmpdir(), "pi-claude-usage-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const ctx = {
-    hasUI: true, isIdle: () => true, hasPendingMessages: () => false,
+    mode: "tui", hasUI: true, signal: new AbortController().signal, isIdle: () => true, hasPendingMessages: () => false,
     model: { provider: failure.provider, id: failure.model },
     sessionManager: { getSessionId: () => "session", getBranch: () => [{ type: "message", id: "failed" }] },
     ui: { notify() {}, setStatus() {} },
   };
   const sent: string[] = [];
-  type Handler = (event: unknown, ctx: unknown) => void;
+  const entries: unknown[] = [];
+  type Handler = (event: unknown, ctx: unknown) => unknown;
   const handlers: Record<string, Handler> = {};
   const pi = {
-    on(name: string, handler: Handler) { handlers[name] = handler; },
+    events: { on(name: string, handler: Handler) { handlers[name] = handler; } },
+    appendEntry(customType: string, data: unknown) { entries.push({ customType, data }); },
+    on(name: string, handler: Handler) {
+      handlers[name] = handler;
+      return () => { delete handlers[name]; };
+    },
     registerCommand(name: string, command: { handler: Handler }) { handlers[name] = command.handler; },
     sendUserMessage(text: string) { sent.push(text); },
   } as unknown as ExtensionAPI;
   const enabled = registerAutoResume(pi, join(root, "disabled"), probe);
-  const emit = (name: string, event: unknown = {}) => handlers[name](event, ctx);
+  const emit = (name: string, event: unknown = {}) => handlers[name]?.(event, ctx);
   const command = (action: string) => emit("claude-code-auto-resume", action);
   async function settle(message: unknown = failure) {
     emit("agent_start");
@@ -67,8 +73,56 @@ function setup(t: TestContext, probe = async (_signal?: AbortSignal) => parseUsa
     emit("agent_settled", { aborted: false });
     await Promise.resolve();
   }
-  return { ctx, sent, command, enabled, emit, settle };
+  return { ctx, sent, entries, command, enabled, emit, settle };
 }
+
+test("only opted-in JSON workers wait and retry the rejected request before settling", async (t) => {
+  const { ctx, entries, emit, sent } = setup(t);
+  ctx.mode = "json";
+  ctx.hasUI = false;
+  ctx.isIdle = () => false;
+  const message = { ...failure, diagnostics: [{ type: "claude-code.rate-limit", details: { resetsAt: now / 1000 + 2 } }] };
+  const end = () => emit("agent_end", { messages: [message] });
+  const boundary = () => emit("agent_before_settle", {
+    entries: [], outcome: "error",
+    context: { contextEntries: [{ sourceEntry: { type: "message", id: "failed", message }, messages: [message] }] },
+  });
+  await end();
+  assert.equal(boundary(), undefined);
+  assert.deepEqual(entries, []);
+
+  emit("claude-code:worker", true);
+  emit("agent_start");
+  const wait = end();
+  assert.deepEqual(entries, [{ customType: "claude-code-auto-resume", data: { reset: now + 2000 } }]);
+  t.mock.timers.tick(1999);
+  assert.equal(boundary(), undefined);
+  t.mock.timers.tick(1);
+  await wait;
+  assert.deepEqual(emit("session_before_compact", { reason: "threshold" }), { cancel: true });
+  assert.equal(emit("session_before_compact", { reason: "overflow" }), undefined);
+  assert.deepEqual(boundary(), {
+    entries: [{ type: "context_edit", targetId: "failed", replacement: null }], continue: true,
+  });
+  emit("agent_start");
+  assert.equal(emit("session_before_compact", { reason: "threshold" }), undefined);
+  assert.equal(boundary(), undefined);
+  assert.deepEqual(sent, []);
+});
+
+test("aborting a worker cancels the wait and leaves the failure intact", async (t) => {
+  const { ctx, entries, emit } = setup(t);
+  const controller = new AbortController();
+  Object.assign(ctx, { mode: "json", hasUI: false, signal: controller.signal });
+  emit("claude-code:worker", true);
+  const wait = emit("agent_end", { messages: [failure] });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(entries.length, 1);
+  controller.abort();
+  await wait;
+  assert.equal(emit("agent_before_settle", { outcome: "error" }), undefined);
+});
 
 test("auto-resume defaults to on and resumes once after both full windows reset", async (t) => {
   const { settle, enabled, sent, ctx } = setup(t);
