@@ -7,6 +7,7 @@ import { Writable } from "node:stream";
 import test from "node:test";
 import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
+  captureProcess,
   cachedClaudeProcessCount,
   ClaudeQuotaError,
   closeClaudeProcesses,
@@ -622,6 +623,16 @@ test("lines up a history with a (no content) assistant turn that Claude Code dro
   assert.deepEqual(withoutMarkers(rewrite(wire, frames)), [{ role: "user", content: frames[0]!.message.content }]);
 });
 
+test("accepts a request from which Claude Code dropped blank user text", () => {
+  // An extension notification, then the empty user message that woke the agent.
+  const frames = prepareFrames([
+    { role: "user", content: [{ type: "text", text: "process exited" }], timestamp: 1 },
+    { role: "user", content: [{ type: "text", text: "" }], timestamp: 1 },
+  ]);
+  const wire = [{ role: "user", content: [text("process exited")] }];
+  assert.deepEqual(rewrite(wire, frames), wire);
+});
+
 test("injects native system history at assistant boundaries", () => {
   const body = {
     system: [
@@ -939,6 +950,15 @@ for (const key of [
     );
   });
 }
+
+test("captures output that arrives after the command's exit event", async () => {
+  const late = "setTimeout(() => process.stdout.write('late output'), 200)";
+  const script = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(late)}], { stdio: "inherit" }).unref()`;
+  const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => !!entry[1]));
+  const result = await captureProcess(process.execPath, ["-e", script], env);
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout, "late output");
+});
 
 test("runs a request through a stream-json Claude executable with an inherited API key", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-claude-code-test-"));

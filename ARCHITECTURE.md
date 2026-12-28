@@ -54,6 +54,10 @@ unless `PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS` is set. Upstream rejections that
 ask for usage credits (for example third-party app classification) are
 rewritten into the same kind of error. The latest rate-limit status is attached
 to the assistant message as a `claude-code.rate-limit` diagnostic.
+Pi's `onResponse` hook also receives each update as `anthropic-ratelimit-unified-*`
+headers for quota and footer extensions. These synthetic responses use status
+200 even on rejection (reported in the status header), since overage may still
+serve the request. A failing observer cannot interrupt a turn.
 
 ## Working directory
 
@@ -102,7 +106,8 @@ tool execution. In particular, it:
   its native system messages rather than user messages. If a request no longer
   lines up with Pi's history, the turn fails rather than sending a guess;
 - relies on replayed assistant frames carrying the model that answered
-  (`responseModel`, recorded from `message_start`, else Pi's stored
+  (`responseModel`, preferring a `fallback_message` usage iteration over
+  `message_start`, else Pi's stored
   `message.model`). Claude Code drops signed thinking from replayed turns it
   cannot attribute to the running model (no tag, `default`, or another
   model), so without the tag every step re-reasons from scratch. Because the
@@ -123,10 +128,25 @@ tool execution. In particular, it:
 - ties cancellation to the active upstream socket as well as the Claude Code
   process.
 
+## Model-switch warnings
+
+If another model answers, Pi warns once per switch, ignoring equivalent
+aliases, snapshot dates, `[1m]` suffixes, and the `default` selection.
+
+## Refusals
+
+When a safety classifier refuses a request, the relay blocks Claude Code's
+fallback retry and the turn ends with an error that includes the API's
+`stop_details` category and explanation when available, omitting any text that
+would trigger Pi's retry or overflow classifiers.
+
 ## Tool schemas
 
 Tool schemas are normalized for Claude Code. Nullable variants and schema
 composition such as `oneOf`, `allOf`, and `anyOf` may be simplified or removed.
+
+Tool names outside `[A-Za-z0-9_-]{1,50}` get a stable alias in Claude Code's
+inventory and history. Pi receives calls under the original tool name.
 
 Exact mid-conversation tool additions and removals, including prompt-cache
 preservation, work only on supported models. Other cases fall back to the

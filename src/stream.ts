@@ -10,6 +10,8 @@ import {
   getCurrentTools,
   getInitialSystemMessage,
   getSystemMessageText,
+  isContextOverflow,
+  isRetryableAssistantError,
   type AssistantMessage,
   type AssistantMessageEventStream,
   type Model,
@@ -22,7 +24,8 @@ import {
 import { describeUsageCreditsRejection } from "./billing.ts";
 import { ClaudeQuotaError, runClaudeRequest } from "./claude-cli.ts";
 import { nativeModel, supportsNativeToolChanges } from "./model-catalog.ts";
-import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
+import { forwardRateLimit } from "./rate-limit.ts";
+import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage, StopDetails } from "./native-types.ts";
 import {
   buildExtraBody,
   getInitialSystemMessages,
@@ -65,7 +68,30 @@ function emptyUsage(): AssistantMessage["usage"] {
   };
 }
 
-function mapStopReason(reason: string | null | undefined): {
+const BASE_REFUSAL_MESSAGE = "The model refused to complete the request";
+
+function trimNonEmpty(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function isSafeRefusalMessage(errorMessage: string): boolean {
+  const candidate = { stopReason: "error", errorMessage } as AssistantMessage;
+  return !isRetryableAssistantError(candidate) && !isContextOverflow(candidate);
+}
+
+function refusalMessage(details?: StopDetails | null): string {
+  const category = trimNonEmpty(details?.category);
+  const explanation = trimNonEmpty(details?.explanation);
+  const withCategory = category ? `${BASE_REFUSAL_MESSAGE} [${category}]` : BASE_REFUSAL_MESSAGE;
+  const base = category && isSafeRefusalMessage(withCategory) ? withCategory : BASE_REFUSAL_MESSAGE;
+  if (explanation) {
+    const full = `${base}: ${explanation}`;
+    if (isSafeRefusalMessage(full)) return full;
+  }
+  return base;
+}
+
+function mapStopReason(reason: string | null | undefined, details?: StopDetails | null): {
   stopReason: StopReason;
   errorMessage?: string;
 } {
@@ -80,7 +106,7 @@ function mapStopReason(reason: string | null | undefined): {
     case "tool_use":
       return { stopReason: "toolUse" };
     case "refusal":
-      return { stopReason: "error", errorMessage: "The model refused to complete the request" };
+      return { stopReason: "error", errorMessage: refusalMessage(details) };
     case "sensitive":
       return { stopReason: "error", errorMessage: "Provider stopped with: sensitive" };
     default:
@@ -130,7 +156,14 @@ function comparableContent(content: AssistantMessage["content"]): unknown[] {
 
 type ToolSchemas = ReadonlyMap<string, Record<string, unknown>>;
 
-function nativeContent(content: NativeContentBlock[], schemas: ToolSchemas): AssistantMessage["content"] {
+type PiNames = ReadonlyMap<string, string>;
+
+function piToolName(nativeName: string, piNames: PiNames): string {
+  const { name } = resolveToolName(nativeName, piNames);
+  return piNames.get(name) ?? name;
+}
+
+function nativeContent(content: NativeContentBlock[], schemas: ToolSchemas, piNames: PiNames): AssistantMessage["content"] {
   const converted: AssistantMessage["content"] = [];
   for (const block of content) {
     if (block.type === "text") {
@@ -149,22 +182,31 @@ function nativeContent(content: NativeContentBlock[], schemas: ToolSchemas): Ass
         redacted: true,
       });
     } else if (block.type === "tool_use") {
-      const name = resolveToolName(block.name, schemas).name;
+      const name = piToolName(block.name, piNames);
       converted.push({ type: "toolCall", id: block.id, name, arguments: coerceStringifiedArguments(block.input, schemas.get(name)) as never });
     }
   }
   return converted;
 }
 
+function fallbackIterationModel(usage: Partial<NativeUsage> | undefined): string | undefined {
+  const entry = Array.isArray(usage?.iterations)
+    ? usage.iterations.findLast((item) => item?.type === "fallback_message" && typeof item.model === "string" && item.model.trim())
+    : undefined;
+  return entry?.model?.trim() || undefined;
+}
+
 class EventTranslator {
   private readonly nativeToContent = new Map<number, number>();
   private sawContentEvent = false;
+  private stopDetails?: StopDetails;
 
   constructor(
     private readonly model: Model<any>,
     private readonly output: AssistantMessage,
     private readonly stream: AssistantMessageEventStream,
-    private readonly schemas: ToolSchemas = new Map(),
+    private readonly schemas: ToolSchemas,
+    private readonly piNames: PiNames,
   ) {}
 
   event(event: AnthropicStreamEvent): void {
@@ -184,9 +226,11 @@ class EventTranslator {
         this.stopBlock(event.index);
         break;
       case "message_delta": {
+        this.applyFallbackModel(event.usage);
+        if (event.delta.stop_details) this.stopDetails = event.delta.stop_details;
         if (event.delta.stop_reason) {
           this.output.rawStopReason = event.delta.stop_reason;
-          const mapped = mapStopReason(event.delta.stop_reason);
+          const mapped = mapStopReason(event.delta.stop_reason, this.stopDetails);
           this.output.stopReason = mapped.stopReason;
           this.output.errorMessage = mapped.errorMessage;
         }
@@ -201,8 +245,8 @@ class EventTranslator {
     usage: NativeUsage,
     initialSystemMessages?: unknown[],
   ): void {
-    canonicalizeToolUseNames(message, this.schemas);
-    const authoritative = nativeContent(message.content, this.schemas);
+    canonicalizeToolUseNames(message, this.piNames);
+    const authoritative = nativeContent(message.content, this.schemas, this.piNames);
     if (!this.sawContentEvent) {
       this.emitComplete(authoritative);
     } else if (JSON.stringify(comparableContent(this.output.content)) !== JSON.stringify(comparableContent(authoritative))) {
@@ -210,15 +254,23 @@ class EventTranslator {
     }
 
     if (message.id) this.output.responseId = message.id;
+    this.applyFallbackModel(usage);
     updateUsage(this.output, this.model, usage);
     this.output.rawStopReason = message.stop_reason ?? undefined;
-    const mapped = mapStopReason(message.stop_reason);
+    const mapped = mapStopReason(message.stop_reason, message.stop_details ?? this.stopDetails);
     this.output.stopReason = mapped.stopReason;
     this.output.errorMessage = mapped.errorMessage;
     this.output.diagnostics = [
       ...(this.output.diagnostics ?? []),
       makeReplayDiagnostic(message, this.output, initialSystemMessages) as never,
     ];
+  }
+
+  private applyFallbackModel(usage: Partial<NativeUsage> | undefined): void {
+    const fallbackModel = fallbackIterationModel(usage);
+    if (fallbackModel) {
+      this.output.responseModel = fallbackModel !== this.model.id ? fallbackModel : undefined;
+    }
   }
 
   private startBlock(nativeIndex: number, native: NativeContentBlock): void {
@@ -249,7 +301,7 @@ class EventTranslator {
       this.output.content.push({
         type: "toolCall",
         id: native.id,
-        name: resolveToolName(native.name, this.schemas).name,
+        name: piToolName(native.name, this.piNames),
         arguments: (native.input ?? {}) as ToolCall["arguments"],
         nativeIndex,
         partialJson: "",
@@ -322,6 +374,13 @@ class EventTranslator {
         this.stream.push({ type: "toolcall_end", contentIndex, toolCall: source, partial: this.output });
       }
     }
+  }
+}
+
+function stripInternalBlockFields(content: AssistantMessage["content"]): void {
+  for (const block of content) {
+    delete (block as Partial<IndexedBlock>).nativeIndex;
+    delete (block as Partial<IndexedToolCall>).partialJson;
   }
 }
 
@@ -412,7 +471,8 @@ export function streamClaudeCode(
         model,
         output,
         stream,
-        new Map(preparedTools.manifest.map((entry) => [entry.name, entry.inputSchema])),
+        new Map(preparedTools.manifest.map((entry) => [preparedTools.piNames.get(entry.name)!, entry.inputSchema])),
+        preparedTools.piNames,
       );
 
       const sessionCwd = await resolveSessionCwd(sourceContext.messages);
@@ -439,6 +499,9 @@ export function streamClaudeCode(
         nativeSystemInjections: nativeTranscript?.systemInjections,
         betas: nativeTranscript ? [NATIVE_TOOL_CHANGES_BETA] : undefined,
         sessionId: options?.cacheRetention === "none" ? undefined : options?.sessionId,
+        onRateLimit: options?.onResponse
+          ? (info) => forwardRateLimit(info, (response) => options.onResponse!(response, model))
+          : undefined,
         onEvent: (event) => translator.event(event),
       });
       translator.finish(response.message, response.usage, response.initialSystemMessages);
@@ -461,6 +524,12 @@ export function streamClaudeCode(
           : []),
       ];
 
+      if (output.stopReason === "error" && output.rawStopReason === "refusal" && !options?.signal?.aborted) {
+        stripInternalBlockFields(output.content);
+        stream.push({ type: "error", reason: "error", error: output });
+        stream.end();
+        return;
+      }
       if (output.stopReason === "error" || output.stopReason === "aborted" || output.stopReason === "pending") {
         throw new Error(output.errorMessage || `Claude Code ended with ${output.stopReason}`);
       }
@@ -476,10 +545,7 @@ export function streamClaudeCode(
           details: { status: "rejected", resetsAt: error.resetsAt },
         });
       }
-      for (const block of output.content) {
-        delete (block as Partial<IndexedBlock>).nativeIndex;
-        delete (block as Partial<IndexedToolCall>).partialJson;
-      }
+      stripInternalBlockFields(output.content);
       stream.push({ type: "error", reason: output.stopReason, error: output });
       stream.end();
     }
