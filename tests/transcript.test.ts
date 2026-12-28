@@ -74,6 +74,42 @@ test("prepares replay frames and groups tool results", () => {
   assert.equal(frames[2]?.shouldQuery, undefined);
 });
 
+test("drops blank user text that Claude Code would remove from its request", () => {
+  const reply: AssistantMessage = {
+    role: "assistant",
+    api: "test",
+    provider: "other",
+    model: "other",
+    content: [{ type: "text", text: "reply" }],
+    usage,
+    stopReason: "stop",
+    timestamp: 1,
+  };
+  const messages: Message[] = [
+    // An image sent without a prompt.
+    { role: "user", content: [{ type: "text", text: "" }, { type: "image", mimeType: "image/png", data: "AA==" }], timestamp: 1 },
+    reply,
+    // An extension notification, then the bare user message that woke the agent.
+    { role: "user", content: [{ type: "text", text: "process exited" }], timestamp: 2 },
+    { role: "user", content: [{ type: "text", text: "" }], timestamp: 2 },
+    { role: "user", content: " \n", timestamp: 2 },
+    reply,
+    // Text with content keeps its own whitespace.
+    { role: "user", content: " continue\n", timestamp: 3 },
+  ];
+
+  assert.deepEqual(
+    prepareFrames(messages).map((frame) => frame.message.content),
+    [
+      [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } }],
+      [{ type: "text", text: "reply" }],
+      [{ type: "text", text: "process exited" }],
+      [{ type: "text", text: "reply" }],
+      [{ type: "text", text: " continue\n" }],
+    ],
+  );
+});
+
 test("sends error tool results as text only because Claude Code drops their images", () => {
   const image = { type: "image" as const, data: "shot", mimeType: "image/png" };
   const call: AssistantMessage = {
@@ -368,6 +404,54 @@ test("keeps native replay only for the same model without changing the source hi
   assert.deepEqual(sameModel[1]?.message.content, native.content);
   const otherModel = prepareFrames(prepareMessages(messages, { ...model, id: "opus" }));
   assert.deepEqual(otherModel[1]?.message.content, [{ type: "text", text: "visible" }]);
+  assert.deepEqual(messages, original);
+});
+
+test("keeps parallel foreign calls distinct and links reversed results after id normalization", () => {
+  const model = { id: "sonnet", api: "claude-code", provider: "claude-code" } as Model<any>;
+  const prefix = "x".repeat(64);
+  const ids = ["a:b", "a/b", "a_b", "a_b_1", prefix + "a", prefix + "b", prefix];
+  const assistant: AssistantMessage = {
+    role: "assistant",
+    api: "openai-responses",
+    provider: "openai",
+    model: "gpt-5",
+    content: ids.map((id) => ({ type: "toolCall", id, name: "lookup", arguments: {} })),
+    usage,
+    stopReason: "toolUse",
+    timestamp: 1,
+  };
+  const results = ids.map((id): Message => ({
+    role: "toolResult",
+    toolCallId: id,
+    toolName: "lookup",
+    content: [{ type: "text", text: id }],
+    isError: false,
+    timestamp: 2,
+  }));
+  const messages: Message[] = [
+    { role: "user", content: "go", timestamp: 0 },
+    assistant,
+    ...[...results].reverse(),
+    { ...assistant, content: assistant.content.slice(0, 1) },
+    results[0]!,
+  ];
+  const original = structuredClone(messages);
+  const frames = prepareFrames(prepareMessages(messages, model));
+  const calls = frames[1]!.message.content as Array<{ id: string }>;
+  const replies = frames[2]!.message.content as Array<{ tool_use_id: string; content: string }>;
+  const mapped = calls.map((call) => call.id);
+  assert.equal(new Set(mapped).size, ids.length);
+  for (const id of mapped) assert.match(id, /^[a-zA-Z0-9_-]{1,64}$/u);
+  ids.forEach((id, i) => {
+    if (/^[a-zA-Z0-9_-]{1,64}$/u.test(id)) assert.equal(mapped[i], id);
+  });
+  assert.deepEqual(replies.map((r) => r.tool_use_id), [...mapped].reverse());
+  assert.deepEqual(replies.map((r) => r.content), [...ids].reverse());
+  // Without a colliding sibling in the next turn, keep the usual mapping.
+  assert.equal((frames[3]!.message.content[0] as { id: string }).id, "a_b");
+  assert.equal((frames[4]!.message.content[0] as { tool_use_id: string }).tool_use_id, "a_b");
+  assert.deepEqual(prepareFrames(prepareMessages(messages, model)), frames);
   assert.deepEqual(messages, original);
 });
 

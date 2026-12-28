@@ -90,16 +90,32 @@ function nativeToolUseId(id: string): string {
 
 export function prepareMessages(messages: Message[], model: Model<any>): Message[] {
   const toolCallIds = new Map<string, string>();
-  const normalized = messages.map((message): Message => {
+  return pairToolCalls(messages).map((message): Message => {
     if (message.role === "toolResult") {
       const id = toolCallIds.get(message.toolCallId);
       return id && id !== message.toolCallId ? { ...message, toolCallId: id } : message;
     }
-    if (
-      message.role !== "assistant" ||
-      (message.provider === model.provider && message.api === model.api && message.model === model.id)
-    ) {
+    if (message.role !== "assistant") return message;
+    toolCallIds.clear();
+    if (message.provider === model.provider && message.api === model.api && message.model === model.id) {
       return message;
+    }
+    // Reserve original IDs first so a normalized call cannot take a later
+    // sibling's valid ID. Result order need not match call order.
+    const used = new Set(message.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : [])));
+    let suffix = 0;
+    function distinctToolUseId(raw: string): string {
+      const mapped = toolCallIds.get(raw);
+      if (mapped !== undefined) return mapped;
+      const base = nativeToolUseId(raw);
+      let id = base;
+      while (id !== raw && used.has(id)) {
+        const tail = `_${++suffix}`;
+        id = base.slice(0, 64 - tail.length) + tail;
+      }
+      used.add(id);
+      toolCallIds.set(raw, id);
+      return id;
     }
     return {
       ...message,
@@ -109,63 +125,56 @@ export function prepareMessages(messages: Message[], model: Model<any>): Message
         // for their own model, and replaying it as text reads as visible reply.
         if (block.type === "thinking") return [];
         if (block.type === "text") return [{ type: "text", text: block.text }];
-        const id = nativeToolUseId(block.id);
-        toolCallIds.set(block.id, id);
+        const id = distinctToolUseId(block.id);
         const { thoughtSignature, ...toolCall } = block;
         return [{ ...toolCall, id }];
       }),
     };
   });
-  return answerOrphanedToolCalls(normalized);
 }
 
-// Mirror pi-ai's transformMessages second pass locally: extension loaders don't expose pi-ai/api/*.
-function answerOrphanedToolCalls(messages: Message[]): Message[] {
+// Pair raw IDs before normalization: an orphaned result might otherwise match a
+// different call whose ID normalizes to the same string.
+function pairToolCalls(messages: Message[]): Message[] {
   const result: Message[] = [];
-  let pendingAssistant: AssistantMessage | undefined;
-  const existingToolResultIds = new Set<string>();
+  const pending = new Map<string, { name: string; timestamp: number }>();
   const heldSystemMessages: SystemMessage[] = [];
-  const closePendingToolCalls = () => {
-    if (pendingAssistant) {
-      for (const block of pendingAssistant.content) {
-        if (block.type !== "toolCall" || existingToolResultIds.has(block.id)) continue;
-        result.push({
-          role: "toolResult",
-          toolCallId: block.id,
-          toolName: block.name,
-          content: [{ type: "text", text: "No result provided" }],
-          isError: true,
-          // Unlike Date.now(), the originating turn's time is stable across replays.
-          timestamp: pendingAssistant.timestamp,
-        });
-      }
-      pendingAssistant = undefined;
+  const close = () => {
+    for (const [id, { name, timestamp }] of pending) {
+      result.push({
+        role: "toolResult",
+        toolCallId: id,
+        toolName: name,
+        content: [{ type: "text", text: "No result provided" }],
+        isError: true,
+        timestamp,
+      });
     }
-    existingToolResultIds.clear();
+    pending.clear();
     result.push(...heldSystemMessages);
     heldSystemMessages.length = 0;
   };
 
   for (const message of messages) {
-    if (message.role === "assistant") {
-      closePendingToolCalls();
-      // Incomplete turns can contain partial tool calls and invalid signed reasoning.
-      if (message.stopReason === "error" || message.stopReason === "aborted") continue;
-      if (message.content.some((block) => block.type === "toolCall")) pendingAssistant = message;
-      result.push(message);
-    } else if (message.role === "toolResult") {
-      existingToolResultIds.add(message.toolCallId);
-      result.push(message);
-    } else if (message.role === "system") {
-      // System updates must not split a tool call from its real or synthetic results.
-      if (pendingAssistant) heldSystemMessages.push(message);
-      else result.push(message);
-    } else {
-      closePendingToolCalls();
-      result.push(message);
+    if (message.role === "toolResult") {
+      if (pending.delete(message.toolCallId)) result.push(message);
+      continue;
     }
+    // System updates must not split a tool call from its real or synthetic results.
+    if (message.role === "system" && pending.size) {
+      heldSystemMessages.push(message);
+      continue;
+    }
+    close();
+    if (message.role === "assistant") {
+      if (message.stopReason === "error" || message.stopReason === "aborted") continue;
+      for (const block of message.content) {
+        if (block.type === "toolCall") pending.set(block.id, { name: block.name, timestamp: message.timestamp });
+      }
+    }
+    result.push(message);
   }
-  closePendingToolCalls();
+  close();
   return result;
 }
 
@@ -219,10 +228,14 @@ function imageBlock(block: ImageContent): Record<string, unknown> {
 }
 
 function userContent(content: string | (TextContent | ImageContent)[]): unknown[] {
-  if (typeof content === "string") return content ? [{ type: "text", text: sanitizeSurrogates(content) }] : [];
-  return content.map((block) =>
-    block.type === "text" ? { type: "text", text: sanitizeSurrogates(block.text) } : imageBlock(block),
-  );
+  // Claude Code drops blank text blocks from user messages, so one kept here
+  // would have no counterpart in its request.
+  if (typeof content === "string") return content.trim() ? [{ type: "text", text: sanitizeSurrogates(content) }] : [];
+  return content
+    .filter((block) => block.type !== "text" || block.text.trim())
+    .map((block) =>
+      block.type === "text" ? { type: "text", text: sanitizeSurrogates(block.text) } : imageBlock(block),
+    );
 }
 
 function toolResultContent(message: ToolResultMessage): string | unknown[] {

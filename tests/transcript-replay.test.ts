@@ -101,7 +101,7 @@ for (const stopReason of ["error", "aborted"] as const) {
         content: [{ type: "tool_use", id: "unfinished", name: `${TOOL_PREFIX}read`, input: {} }],
       }, interrupted) as never];
       const next = atEnd ? [] : [user()];
-      const messages: Message[] = [user("go"), interrupted, ...next];
+      const messages: Message[] = [user("go"), interrupted, answer("unfinished"), ...next];
       const original = structuredClone(messages);
       deepFreeze(messages);
       const prepared = prepareMessages(messages, model);
@@ -178,6 +178,13 @@ test("closes each tool batch before the next assistant, even when that assistant
   assert.equal(prepared[6], last);
   const frames = prepareFrames(prepared);
   assert.deepEqual(frames.map((frame) => frame.type), ["user", "assistant", "user", "assistant", "user"]);
+});
+
+test("pairs results once by original ID before normalizing foreign calls", () => {
+  const foreign = turn(["a:b"], { provider: "other" });
+  const messages = [user(), foreign, answer("a_b"), answer("a:b"), answer("a:b"), user(), answer("a:b")];
+  const results = prepareMessages(messages, model).filter((message) => message.role === "toolResult");
+  assert.deepEqual(results, [{ ...answer("a:b"), toolCallId: "a_b" }]);
 });
 
 test("accounts for both existing and missing results using normalized foreign IDs", () => {
