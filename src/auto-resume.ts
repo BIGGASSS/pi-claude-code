@@ -1,5 +1,6 @@
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import timers from "node:timers/promises";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { PROVIDER_ID } from "./model-catalog.ts";
@@ -11,6 +12,7 @@ const ACCOUNT_LIMIT = /^(?:Claude Code account quota exceeded|Incomplete Claude 
 // As in T3 Code's usageLimitRecovery, arm only the failed turn, never a
 // previously expired reset. Only the preference survives a restart, not a timer.
 export function registerAutoResume(pi: ExtensionAPI, disabledFile = join(getAgentDir(), `${COMMAND}.disabled`), probe = readUsage) {
+  let worker = false;
   let failure: AssistantMessage | undefined;
   let pending: AbortController | undefined;
   const enabled = () => !existsSync(disabledFile);
@@ -24,7 +26,7 @@ export function registerAutoResume(pi: ExtensionAPI, disabledFile = join(getAgen
   async function schedule(ctx: ExtensionContext, message: AssistantMessage) {
     if (pending || ctx.model?.provider !== PROVIDER_ID || ctx.model.id !== message.model) return;
     pending = new AbortController();
-    const { signal } = pending;
+    const signal = ctx.signal ? AbortSignal.any([pending.signal, ctx.signal]) : pending.signal;
     const session = ctx.sessionManager.getSessionId();
     // A rename, usage entry or thinking-level change advances the leaf without changing the turn.
     const contextId = () => ctx.sessionManager.getBranch().findLast(
@@ -38,14 +40,39 @@ export function registerAutoResume(pi: ExtensionAPI, disabledFile = join(getAgen
     // Node treats out-of-range timeouts as 1ms. Neither they nor stale data should cause a retry.
     if (reset === undefined || !(delay > 0 && delay <= 2_147_483_647)) {
       pending = undefined;
-      ctx.ui.notify("Claude Code auto-resume skipped: no future usage reset reported.", "warning");
+      if (ctx.hasUI) ctx.ui.notify("Claude Code auto-resume skipped: no future usage reset reported.", "warning");
+      return;
+    }
+    const current = () => enabled() && !ctx.hasPendingMessages() && ctx.model?.provider === PROVIDER_ID &&
+      ctx.model.id === message.model && ctx.sessionManager.getSessionId() === session && contextId() === turn;
+    if (ctx.mode === "json") {
+      // Keep the current run alive (and abortable) until the reset. JSON mode
+      // exits after settlement, so an unref'ed timer can't resume a worker.
+      pi.appendEntry(COMMAND, { reset });
+      const elapsed = await timers.setTimeout(delay, true, { signal }).catch(() => false);
+      if (!elapsed || signal.aborted || !current()) return;
+
+      // Pi checks for threshold compaction between agent_end and settlement.
+      // Preserve the failed turn until the retry starts, then remove both hooks.
+      const defer = pi.on("session_before_compact", ({ reason }) =>
+        reason === "threshold" ? { cancel: true } : undefined);
+      const retry = pi.on("agent_before_settle", (event) => {
+        if (event.outcome !== "error" || !current()) return;
+        // Omit only the rejected response, keeping the prompt and tool results.
+        const last = event.context.contextEntries.findLast((entry) => entry.messages.length)?.sourceEntry;
+        if (last?.type !== "message" || last.message !== message) return;
+        return {
+          entries: [...event.entries, { type: "context_edit", targetId: last.id, replacement: null }],
+          continue: true,
+        };
+      });
+      signal.addEventListener("abort", defer, { once: true });
+      signal.addEventListener("abort", retry, { once: true });
       return;
     }
     const timer = setTimeout(() => {
       cancel();
-      if (!enabled() || !ctx.isIdle() || ctx.hasPendingMessages() || ctx.model?.provider !== PROVIDER_ID ||
-          ctx.model.id !== message.model || ctx.sessionManager.getSessionId() !== session ||
-          contextId() !== turn) return;
+      if (!ctx.isIdle() || !current()) return;
       pi.sendUserMessage("Continue where you left off.");
     }, delay);
     timer.unref();
@@ -58,15 +85,17 @@ export function registerAutoResume(pi: ExtensionAPI, disabledFile = join(getAgen
     ctx.ui.notify(`Claude Code resumes ${formatReset(reset)} · ${action}`, "info");
   }
 
+  pi.events.on("claude-code:worker", (value) => { worker = value === true; });
   pi.on("agent_start", cancel);
   pi.on("model_select", cancel);
   pi.on("session_tree", cancel);
   pi.on("session_compact", cancel);
   pi.on("session_shutdown", cancel);
-  pi.on("agent_end", (event) => {
+  pi.on("agent_end", (event, ctx) => {
     const last = event.messages.at(-1);
     failure = last?.role === "assistant" && last.provider === PROVIDER_ID && last.stopReason === "error" &&
       ACCOUNT_LIMIT.test(last.errorMessage ?? "") ? last : undefined;
+    if (worker && ctx.mode === "json" && failure && enabled()) return schedule(ctx, failure);
   });
   pi.on("agent_settled", (event, ctx) => {
     if (event.aborted || !ctx.hasUI) return cancel();
