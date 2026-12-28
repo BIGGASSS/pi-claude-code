@@ -6,8 +6,14 @@ import test from "node:test";
 import { closeClaudeProcesses } from "../src/claude-cli.ts";
 import { CLAUDE_CODE_MODELS } from "../src/model-catalog.ts";
 import { streamClaudeCode } from "../src/stream.ts";
+import { prepareFrames, prepareTools } from "../src/transcript.ts";
 
-test("hands Pi a tool call for a tool it never declared", async () => {
+const longName = "mcp__cloudflare_builds__workers_builds_get_build_logs";
+for (const [label, declaredName, expectedName, discover] of [
+  ["passes unknown tool names through", "mcp__datadog__aggregate_rum_events", "aggregate_rum_events", false],
+  ["maps a discovered tool back to its Pi name", longName, longName, true],
+  ["replays an original tool name under its declared alias", "probe.v2", "probe.v2", false],
+] as const) test(label, async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-claude-code-stream-"));
   const executable = join(root, "fake-claude.mjs");
   await writeFile(
@@ -18,6 +24,21 @@ if (process.argv.includes("auth") && process.argv.includes("status")) {
   console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "test"}));
   process.exit(0);
 }
+${discover ? `
+const { execFileSync } = await import("node:child_process");
+const { readFileSync } = await import("node:fs");
+const option = (name) => process.argv[process.argv.indexOf(name) + 1];
+const { pi } = JSON.parse(option("--mcp-config")).mcpServers;
+const listing = execFileSync(pi.command, pi.args, {
+  input: JSON.stringify({jsonrpc:"2.0", id:1, method:"tools/list"}) + "\\n",
+  encoding: "utf8", env: {...process.env, ...pi.env},
+});
+const wireName = "mcp__pi__" + JSON.parse(listing).result.tools[0].name;
+const settings = JSON.parse(readFileSync(option("--settings"), "utf8"));
+if (!JSON.parse(settings.env.CLAUDE_CODE_EXTRA_BODY).tools.some(t => t.name === wireName)) {
+  throw new Error("Discovered tool is absent from native declarations: " + wireName);
+}
+` : `const wireName = "mcp__pi__${expectedName}";`}
 const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
 for await (const line of input) {
   const frame = JSON.parse(line);
@@ -27,10 +48,10 @@ for await (const line of input) {
   }
   if (frame.type !== "user") continue;
   const usage = {input_tokens: 3, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0};
-  const content = [{type: "tool_use", id: "tool_fake", name: "mcp__pi__aggregate_rum_events", input: {query: "*"}}];
+  const content = [{type: "tool_use", id: "tool_fake", name: wireName, input: {query: "*"}}];
   const events = [
     {type: "message_start", message: {id: "m_fake", model: "claude-opus-5-6", role: "assistant", content: [], usage}},
-    {type: "content_block_start", index: 0, content_block: {type: "tool_use", id: "tool_fake", name: "mcp__pi__aggregate_rum_events", input: {}}},
+    {type: "content_block_start", index: 0, content_block: {type: "tool_use", id: "tool_fake", name: wireName, input: {}}},
     {type: "content_block_delta", index: 0, delta: {type: "input_json_delta", partial_json: '{"query":"*"}'}},
     {type: "content_block_stop", index: 0},
     {type: "message_delta", delta: {stop_reason: "tool_use"}, usage},
@@ -47,12 +68,20 @@ for await (const line of input) {
 
   try {
     const model = CLAUDE_CODE_MODELS.find((candidate) => candidate.id === "claude-opus-5-5")!;
+    const tool = { name: declaredName, description: "Probe", parameters: { type: "object" } };
     const stream = streamClaudeCode(
       model,
       {
         systemPrompt: "system",
-        messages: [{ role: "user", content: [{ type: "text", text: "count errors" }], timestamp: 0 }],
-        tools: [{ name: "mcp__datadog__aggregate_rum_events", description: "Aggregate RUM", parameters: { type: "object" } }],
+        messages: [
+          {
+            role: "system",
+            content: "system",
+            toolsAdded: [tool],
+            timestamp: 0,
+          },
+          { role: "user", content: [{ type: "text", text: "Run the probe" }], timestamp: 1 },
+        ],
       } as never,
       { env: { PI_CLAUDE_CODE_COMMAND: executable }, timeoutMs: 5_000, cacheRetention: "none" } as never,
     );
@@ -62,8 +91,16 @@ for await (const line of input) {
     assert.equal(message.responseModel, "claude-opus-5-6");
     assert.deepEqual(
       message.content.map((block) => (block.type === "toolCall" ? [block.name, block.arguments] : block.type)),
-      [["aggregate_rum_events", { query: "*" }]],
+      [[expectedName, { query: "*" }]],
     );
+    if (expectedName === declaredName) {
+      const replay = prepareFrames([
+        { role: "user", content: "Run the probe", timestamp: 1 }, message,
+        { role: "toolResult", toolCallId: "tool_fake", toolName: expectedName, content: [], isError: false, timestamp: 2 },
+      ]);
+      const call = replay[1]!.message.content[0] as { name: string };
+      assert.equal(call.name, prepareTools([tool as never]).nativeTools[0]!.name);
+    }
   } finally {
     await closeClaudeProcesses();
     await rm(root, { recursive: true, force: true });
@@ -278,6 +315,77 @@ for await (const line of input) {
       message.content.map((block) => (block.type === "toolCall" ? [block.name, block.arguments] : block.type)),
       [["ask", { questions: [{ header: "h" }] }]],
     );
+  } finally {
+    await closeClaudeProcesses();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("forwards Claude Code rate-limit updates to Pi's onResponse hook", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-claude-code-rate-"));
+  const executable = join(root, "fake-claude.mjs");
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "test"}));
+  process.exit(0);
+}
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.type === "control_request" && frame.request?.subtype === "initialize") {
+    console.log(JSON.stringify({type: "control_response", response: {subtype: "success", request_id: frame.request_id, response: {models: []}}}));
+    continue;
+  }
+  if (frame.type !== "user") continue;
+  const usage = {input_tokens: 3, output_tokens: 1};
+  const events = [
+    {type: "message_start", message: {id: "m_rate", role: "assistant", content: [], usage}},
+    {type: "content_block_start", index: 0, content_block: {type: "text", text: ""}},
+    {type: "content_block_delta", index: 0, delta: {type: "text_delta", text: "ok"}},
+    {type: "content_block_stop", index: 0},
+    {type: "message_delta", delta: {stop_reason: "end_turn"}, usage},
+    {type: "message_stop"}
+  ];
+  for (const event of events) console.log(JSON.stringify({type: "stream_event", event}));
+  console.log(JSON.stringify({type: "assistant", message: {id: "m_rate", role: "assistant", content: [{type: "text", text: "ok"}], stop_reason: "end_turn", usage}}));
+  console.log(JSON.stringify({type: "rate_limit_event", rate_limit_info: {
+    status: "allowed_warning", rateLimitType: "five_hour", utilization: 0.42, resetsAt: 1789770600,
+    unifiedWindows: { five_hour: { utilization: 0.42, resetsAt: 1789770600 } }
+  }}));
+  console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage}));
+}
+`,
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+  const model = CLAUDE_CODE_MODELS.find((candidate) => candidate.id === "claude-opus-5-5")!;
+  const responses: Array<{ status?: number; headers?: Record<string, string>; model?: unknown }> = [];
+  try {
+    const message = await streamClaudeCode(
+      model,
+      {
+        messages: [
+          { role: "system", content: "system", timestamp: 0 },
+          { role: "user", content: [{ type: "text", text: "hello" }], timestamp: 1 },
+        ],
+      } as never,
+      {
+        env: { PI_CLAUDE_CODE_COMMAND: executable },
+        timeoutMs: 5_000,
+        cacheRetention: "none",
+        onResponse: (response: { status?: number; headers?: Record<string, string> }, served: unknown) =>
+          responses.push({ ...response, model: served }),
+      } as never,
+    ).result();
+    assert.equal(message.stopReason, "stop", message.errorMessage);
+    assert.equal(responses.length, 1);
+    assert.equal(responses[0]?.status, 200);
+    assert.equal(responses[0]?.headers?.["anthropic-ratelimit-unified-status"], "allowed_warning");
+    assert.equal(responses[0]?.headers?.["anthropic-ratelimit-unified-5h-utilization"], "0.42");
+    assert.equal((responses[0]?.model as { id?: string }).id, model.id);
   } finally {
     await closeClaudeProcesses();
     await rm(root, { recursive: true, force: true });
